@@ -1,8 +1,5 @@
 using System;
-using System.Diagnostics;
 using System.Drawing;
-using System.Linq;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace HypershotLite
@@ -11,31 +8,23 @@ namespace HypershotLite
     {
         private readonly Label statusLabel;
         private readonly Label processLabel;
-        private readonly Button checkButton;
+        private readonly TextBox diagnosticBox;
+        private readonly Button loadButton;
 
-        private const uint ProcessVmRead = 0x0010;
-        private const uint ProcessQueryInformation = 0x0400;
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr OpenProcess(
-            uint desiredAccess,
-            bool inheritHandle,
-            int processId);
-
-        [DllImport("kernel32.dll")]
-        private static extern bool CloseHandle(IntPtr handle);
+        private RobloxMemory memory;
+        private GameReader reader;
 
         public MainForm()
         {
-            Text = "HypershotLite V2";
-            Width = 560;
-            Height = 360;
+            Text = "HypershotLite V2 - Game Reader";
+            Width = 670;
+            Height = 460;
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             BackColor = Color.FromArgb(18, 20, 27);
             ForeColor = Color.White;
-            Font = new Font("Segoe UI", 11F);
+            Font = new Font("Segoe UI", 10F);
 
             var title = new Label
             {
@@ -43,142 +32,142 @@ namespace HypershotLite
                 Font = new Font("Segoe UI Semibold", 23F),
                 ForeColor = Color.FromArgb(110, 255, 165),
                 AutoSize = true,
-                Left = 34,
-                Top = 26
+                Left = 32,
+                Top = 24
             };
 
             var subtitle = new Label
             {
-                Text = "Clean bootstrap - external Windows build",
+                Text = "External game reader - profile diagnostic",
                 ForeColor = Color.Silver,
                 AutoSize = true,
-                Left = 38,
-                Top = 82
+                Left = 36,
+                Top = 78
             };
 
             statusLabel = new Label
             {
-                Text = "Ready",
-                Font = new Font("Segoe UI Semibold", 14F),
+                Text = "Join Hypershot, then click LOAD READER.",
+                Font = new Font("Segoe UI Semibold", 12F),
                 AutoSize = true,
-                Left = 38,
-                Top = 137
+                Left = 36,
+                Top = 122
             };
 
             processLabel = new Label
             {
-                Text = "This build checks Roblox read access.",
+                Text = "No memory writes. No DLL injection.",
                 ForeColor = Color.LightGray,
                 AutoSize = true,
-                Left = 39,
-                Top = 176
+                Left = 37,
+                Top = 157
             };
 
-            checkButton = new Button
+            loadButton = new Button
             {
-                Text = "CHECK ROBLOX",
-                Left = 38,
-                Top = 225,
-                Width = 465,
-                Height = 43,
+                Text = "LOAD READER",
+                Left = 36,
+                Top = 198,
+                Width = 570,
+                Height = 42,
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(42, 153, 94),
                 ForeColor = Color.White
             };
 
-            checkButton.FlatAppearance.BorderSize = 0;
-            checkButton.Click += CheckButtonClick;
+            loadButton.FlatAppearance.BorderSize = 0;
+            loadButton.Click += LoadButtonClick;
 
-            var note = new Label
+            diagnosticBox = new TextBox
             {
-                Text = "Aim and ESP are added after this bootstrap is verified.",
-                ForeColor = Color.Silver,
-                AutoSize = true,
-                Left = 39,
-                Top = 283
+                Left = 36,
+                Top = 261,
+                Width = 570,
+                Height = 115,
+                Multiline = true,
+                ReadOnly = true,
+                BackColor = Color.FromArgb(8, 10, 15),
+                ForeColor = Color.LightGray,
+                BorderStyle = BorderStyle.FixedSingle,
+                ScrollBars = ScrollBars.Vertical,
+                Text =
+                    "Waiting...\r\n" +
+                    "Open normal Roblox Player and enter a Hypershot match first."
             };
 
             Controls.Add(title);
             Controls.Add(subtitle);
             Controls.Add(statusLabel);
             Controls.Add(processLabel);
-            Controls.Add(checkButton);
-            Controls.Add(note);
+            Controls.Add(loadButton);
+            Controls.Add(diagnosticBox);
 
-            Shown += (_, _) => CheckRoblox();
+            FormClosing += (_, _) => Cleanup();
         }
 
-        private void CheckButtonClick(object sender, EventArgs e)
+        private void LoadButtonClick(object sender, EventArgs e)
         {
-            CheckRoblox();
-        }
-
-        private void CheckRoblox()
-        {
-            checkButton.Enabled = false;
+            loadButton.Enabled = false;
 
             try
             {
-                Process roblox = Process
-                    .GetProcessesByName("RobloxPlayerBeta")
-                    .FirstOrDefault();
+                Cleanup();
 
-                if (roblox == null)
+                memory = new RobloxMemory();
+
+                if (!memory.Open())
                 {
-                    statusLabel.Text = "Open normal Roblox Player";
+                    statusLabel.Text = "Could not open Roblox";
                     statusLabel.ForeColor =
-                        Color.FromArgb(255, 195, 105);
+                        Color.FromArgb(255, 190, 100);
 
-                    processLabel.Text =
-                        "RobloxPlayerBeta.exe was not found.";
-
+                    diagnosticBox.Text = memory.LastError;
                     return;
                 }
 
-                using (roblox)
+                processLabel.Text =
+                    "Roblox process ID: " + memory.Process.Id +
+                    " | Version: " + memory.Version;
+
+                reader = new GameReader(memory);
+
+                if (!reader.Attach())
                 {
-                    processLabel.Text =
-                        "Roblox found - process ID: " + roblox.Id;
-
-                    IntPtr handle = OpenProcess(
-                        ProcessVmRead | ProcessQueryInformation,
-                        false,
-                        roblox.Id);
-
-                    if (handle == IntPtr.Zero)
-                    {
-                        statusLabel.Text = "Read access denied";
-                        statusLabel.ForeColor =
-                            Color.FromArgb(255, 195, 105);
-
-                        processLabel.Text =
-                            "Run HypershotLite as administrator.";
-
-                        return;
-                    }
-
-                    CloseHandle(handle);
-
-                    statusLabel.Text = "Bootstrap connected";
+                    statusLabel.Text = "Game reader needs an offset update";
                     statusLabel.ForeColor =
-                        Color.FromArgb(110, 255, 165);
+                        Color.FromArgb(255, 190, 100);
 
-                    processLabel.Text =
-                        "Roblox read access works. Bootstrap successful.";
-                }
+                    diagnosticBox.Text = reader.Error;
+                    return;
+                }a
+
+                statusLabel.Text = "Game reader connected";
+                statusLabel.ForeColor =
+                    Color.FromArgb(110, 255, 165);
+
+                diagnosticBox.Text = reader.DiagnosticSummary();
             }
             catch (Exception error)
             {
-                statusLabel.Text = "Check failed";
+                statusLabel.Text = "Reader error";
                 statusLabel.ForeColor =
                     Color.FromArgb(255, 130, 130);
 
-                processLabel.Text = error.Message;
+                diagnosticBox.Text =
+                    error.GetType().Name + "\r\n" +
+                    error.Message;
             }
             finally
             {
-                checkButton.Enabled = true;
+                loadButton.Enabled = true;
             }
+        }
+
+        private void Cleanup()
+        {
+            memory?.Close();
+            memory = null;
+            reader = null;
         }
     }
 }
