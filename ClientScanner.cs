@@ -15,8 +15,11 @@ namespace HypershotLite
         private const uint PageExecuteRead = 0x20;
         private const uint PageExecuteReadWrite = 0x40;
         private const uint PageExecuteWriteCopy = 0x80;
-
         private const uint PageGuard = 0x100;
+
+        private const uint MemPrivate = 0x20000;
+        private const uint MemMapped = 0x40000;
+        private const uint MemImage = 0x1000000;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MemoryBasicInformation64
@@ -32,9 +35,7 @@ namespace HypershotLite
             public uint Alignment2;
         }
 
-        [DllImport(
-            "kernel32.dll",
-            SetLastError = true)]
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern UIntPtr VirtualQueryEx(
             IntPtr process,
             UIntPtr address,
@@ -45,16 +46,14 @@ namespace HypershotLite
             RobloxMemory memory)
         {
             var output = new StringBuilder();
+            var findings = new List<string>();
+            var regionLog = new List<string>();
 
             output.AppendLine(
-                "HypershotLite V2 client diagnostic v2");
+                "HypershotLite V2 client diagnostic v3");
 
             output.AppendLine(
                 "Roblox file version: " + memory.Version);
-
-            output.AppendLine(
-                "UTC time: " +
-                DateTime.UtcNow.ToString("O"));
 
             output.AppendLine(
                 "Main image base: 0x" +
@@ -65,12 +64,6 @@ namespace HypershotLite
                 Marshal.SizeOf<MemoryBasicInformation64>());
 
             output.AppendLine();
-
-            if (memory.Process == null)
-            {
-                output.AppendLine("Roblox process is missing.");
-                return output.ToString();
-            }
 
             IntPtr process = NativeMethods.OpenProcess(
                 NativeMethods.ProcessVmRead |
@@ -86,52 +79,92 @@ namespace HypershotLite
 
             try
             {
-                var findings = new List<string>();
+                ulong address = 0;
+                int queried = 0;
+                int readable = 0;
+                long totalBytes = 0;
 
-                ulong address = 0x10000;
-                int queriedRegions = 0;
-                int readableRegions = 0;
-                long bytesRead = 0;
-
-                while (address < 0x00007FFFFFFFFFFF &&
-                       queriedRegions < 20000)
+                while (address < 0x00007FFFFFFFF000 &&
+                       queried < 30000)
                 {
-                    UIntPtr result = VirtualQueryEx(
+                    UIntPtr returned = VirtualQueryEx(
                         process,
                         (UIntPtr)address,
                         out MemoryBasicInformation64 info,
                         (UIntPtr)Marshal.SizeOf<
                             MemoryBasicInformation64>());
 
-                    if (result == UIntPtr.Zero)
+                    if (returned == UIntPtr.Zero)
                     {
                         output.AppendLine(
                             "VirtualQueryEx ended at 0x" +
                             address.ToString("X") +
-                            ", Windows error " +
+                            " with error " +
                             Marshal.GetLastWin32Error());
 
                         break;
                     }
 
-                    queriedRegions++;
+                    queried++;
 
-                    ulong regionBase = info.BaseAddress;
-                    ulong regionSize = info.RegionSize;
+                    if (queried <= 30 ||
+                        info.RegionSize > 0x4000000)
+                    {
+                        regionLog.Add(
+                            "#" + queried +
+                            " base=0x" +
+                            info.BaseAddress.ToString("X") +
+                            " size=0x" +
+                            info.RegionSize.ToString("X") +
+                            " state=0x" +
+                            info.State.ToString("X") +
+                            " protect=0x" +
+                            info.Protect.ToString("X") +
+                            " type=0x" +
+                            info.Type.ToString("X"));
+                    }
 
-                    if (regionBase == 0 ||
-                        regionSize < 0x1000 ||
-                        regionSize > 0x80000000)
+                    ulong baseAddress = info.BaseAddress;
+                    ulong size = info.RegionSize;
+
+                    if (baseAddress < address)
                     {
                         output.AppendLine(
-                            "Invalid region encountered; stopping scan.");
+                            "Backward/invalid base skipped.");
 
+                        baseAddress = address;
+                    }
+
+                    if (size == 0)
+                    {
+                        address += 0x1000;
+                        continue;
+                    }
+
+                    ulong next;
+
+                    try
+                    {
+                        next = checked(baseAddress + size);
+                    }
+                    catch (OverflowException)
+                    {
                         break;
                     }
 
-                    bool committed = info.State == MemCommit;
+                    if (next <= address)
+                    {
+                        if (baseAddress + 0x1000 <= address)
+                            break;
 
-                    bool readable =
+                        address = baseAddress + 0x1000;
+                        continue;
+                    }
+
+                    bool committed =
+                        info.State == MemCommit;
+
+                    bool readablePage =
                         info.Protect == PageReadOnly ||
                         info.Protect == PageReadWrite ||
                         info.Protect == PageWriteCopy ||
@@ -142,86 +175,86 @@ namespace HypershotLite
                     bool guarded =
                         (info.Protect & PageGuard) != 0;
 
+                    bool usefulType =
+                        info.Type == MemPrivate ||
+                        info.Type == MemMapped ||
+                        info.Type == MemImage;
+
                     if (committed &&
-                        readable &&
+                        readablePage &&
                         !guarded &&
-                        regionSize <= 0x4000000)
+                        usefulType)
                     {
-                        readableRegions++;
+                        readable++;
 
-                        const int chunkSize = 1024 * 1024;
+                        const ulong chunkSize = 1024 * 1024;
 
-                        for (ulong offset = 0;
-                            offset < regionSize;
-                            offset += chunkSize)
+                        for (ulong readBase = baseAddress;
+                            readBase < next;
+                            readBase += chunkSize)
                         {
+                            ulong remaining = next - readBase;
+
                             int length = (int)Math.Min(
-                                (ulong)chunkSize,
-                                regionSize - offset);
+                                chunkSize,
+                                remaining);
 
                             if (!memory.ReadBytes(
-                                regionBase + offset,
+                                readBase,
                                 length,
                                 out byte[] bytes))
                                 continue;
 
-                            bytesRead += bytes.Length;
+                            totalBytes += bytes.Length;
 
                             FindAscii(
                                 bytes,
-                                regionBase + offset,
+                                readBase,
                                 "DataModel",
                                 findings);
 
                             FindAscii(
                                 bytes,
-                                regionBase + offset,
+                                readBase,
                                 "Players",
                                 findings);
 
                             FindAscii(
                                 bytes,
-                                regionBase + offset,
+                                readBase,
                                 "Workspace",
                                 findings);
 
                             FindAscii(
                                 bytes,
-                                regionBase + offset,
+                                readBase,
                                 "HumanoidRootPart",
                                 findings);
 
-                            if (findings.Count >= 400)
+                            if (findings.Count >= 500)
                                 break;
                         }
                     }
 
-                    ulong next = regionBase + regionSize;
-
-                    if (next <= address)
-                        break;
-
                     address = next;
 
-                    if (findings.Count >= 400)
+                    if (findings.Count >= 500)
                         break;
                 }
 
-                output.AppendLine(
-                    "Regions queried: " + queriedRegions);
+                output.AppendLine("Regions queried: " + queried);
+                output.AppendLine("Readable regions sampled: " + readable);
+                output.AppendLine("Bytes successfully read: " + totalBytes);
+                output.AppendLine("Text records collected: " + findings.Count);
+                output.AppendLine();
 
-                output.AppendLine(
-                    "Readable regions sampled: " +
-                    readableRegions);
+                output.AppendLine("=== Early/large region diagnostics ===");
 
-                output.AppendLine(
-                    "Bytes successfully read: " + bytesRead);
-
-                output.AppendLine(
-                    "Text records collected: " +
-                    findings.Count);
+                foreach (string line in regionLog)
+                    output.AppendLine(line);
 
                 output.AppendLine();
+                output.AppendLine("=== String findings ===");
 
                 foreach (string finding in findings)
                     output.AppendLine(finding);
@@ -240,25 +273,22 @@ namespace HypershotLite
         }
 
         private static void FindAscii(
-            byte[] haystack,
+            byte[] bytes,
             ulong baseAddress,
             string text,
-            List<string> output)
+            List<string> findings)
         {
             byte[] needle = Encoding.ASCII.GetBytes(text);
 
-            for (int index = 0;
-                index + needle.Length <= haystack.Length;
-                index++)
+            for (int start = 0;
+                start + needle.Length <= bytes.Length;
+                start++)
             {
                 bool match = true;
 
-                for (int needleIndex = 0;
-                    needleIndex < needle.Length;
-                    needleIndex++)
+                for (int i = 0; i < needle.Length; i++)
                 {
-                    if (haystack[index + needleIndex] !=
-                        needle[needleIndex])
+                    if (bytes[start + i] != needle[i])
                     {
                         match = false;
                         break;
@@ -268,12 +298,12 @@ namespace HypershotLite
                 if (!match)
                     continue;
 
-                output.Add(
+                findings.Add(
                     text +
                     " at 0x" +
-                    (baseAddress + (ulong)index).ToString("X"));
+                    (baseAddress + (ulong)start).ToString("X"));
 
-                if (output.Count >= 400)
+                if (findings.Count >= 500)
                     return;
             }
         }
