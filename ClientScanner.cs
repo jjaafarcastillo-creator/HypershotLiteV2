@@ -20,6 +20,8 @@ namespace HypershotLite
         private const uint PageExecuteWriteCopy = 0x80;
         private const uint PageGuard = 0x100;
 
+        private const int ChunkSize = 1024 * 1024;
+
         [StructLayout(LayoutKind.Sequential)]
         private struct MemoryBasicInformation64
         {
@@ -38,7 +40,6 @@ namespace HypershotLite
         {
             public ulong Base;
             public ulong Size;
-            public bool PrivateMemory;
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -51,8 +52,7 @@ namespace HypershotLite
         public static string ScanForDiagnostics(
             RobloxMemory memory)
         {
-            var scanner = new ClientScanner();
-            return scanner.Run(memory);
+            return new ClientScanner().Run(memory);
         }
 
         private string Run(RobloxMemory memory)
@@ -60,203 +60,230 @@ namespace HypershotLite
             var output = new StringBuilder();
 
             output.AppendLine(
-                "HypershotLite V2 client discovery v4");
+                "HypershotLite V2 client discovery v5");
 
             output.AppendLine(
                 "Roblox version: " + memory.Version);
 
             output.AppendLine(
-                "Roblox main module: 0x" +
+                "Roblox module base: 0x" +
                 memory.ImageBase.ToString("X"));
 
-            IntPtr process = NativeMethods.OpenProcess(
+            IntPtr handle = NativeMethods.OpenProcess(
                 NativeMethods.ProcessVmRead |
                 NativeMethods.ProcessQueryInformation,
                 false,
                 memory.Process.Id);
 
-            if (process == IntPtr.Zero)
-            {
-                output.AppendLine("OpenProcess failed.");
-                return output.ToString();
-            }
+            if (handle == IntPtr.Zero)
+                return output + "\nOpenProcess failed.";
 
             try
             {
-                List<Region> regions = ReadRegions(process);
+                var regions = ReadRegions(handle);
 
                 output.AppendLine(
                     "Readable regions: " + regions.Count);
 
                 var descriptors = new HashSet<ulong>();
-                long scannedBytes = 0;
+                long bytesScanned = 0;
 
-                // DataModel has nine characters. When stored as an MSVC
-                // short std::string, size=9 and capacity=15.
+                // First pass: locate a short std::string containing
+                // exactly "DataModel", with length 9 and capacity 15.
                 foreach (Region region in regions)
                 {
-                    ScanChunks(
+                    ScanRegion(
                         memory,
                         region,
-                        (address, bytes) =>
+                        (baseAddress, bytes) =>
                         {
-                            scannedBytes += bytes.LongLength;
-                            FindDescriptorCandidates(
+                            bytesScanned += bytes.LongLength;
+
+                            FindDescriptors(
                                 memory,
-                                address,
+                                baseAddress,
                                 bytes,
                                 descriptors);
 
-                            return descriptors.Count < 300;
+                            return descriptors.Count < 100;
                         });
                 }
 
                 output.AppendLine(
-                    "Bytes scanned: " + scannedBytes);
+                    "Bytes scanned: " + bytesScanned);
 
                 output.AppendLine(
-                    "Candidate DataModel descriptors: " +
+                    "Candidate descriptors: " +
                     descriptors.Count);
 
-                var reader = new GameReader(memory);
-
-                ulong discoveredModel = 0;
-                ulong discoveredPlayers = 0;
-                ulong discoveredWorkspace = 0;
-                ulong discoveredChildrenOffset = 0;
-
-                int checkedInstances = 0;
-                int descriptorMatches = 0;
-
-                if (descriptors.Count != 0)
+                if (descriptors.Count == 0)
                 {
-                    foreach (Region region in regions)
+                    output.AppendLine(
+                        "No valid exact DataModel string record found.");
+
+                    output.AppendLine(
+                        "The class-name profile needs a wider probe.");
+
+                    return output.ToString();
+                }
+
+                foreach (ulong descriptor in descriptors)
+                {
+                    output.AppendLine(
+                        "Descriptor: 0x" +
+                        descriptor.ToString("X"));
+
+                    if (memory.ReadBytes(
+                        descriptor,
+                        0x50,
+                        out byte[] bytes))
                     {
-                        // Live Instance allocations are normally private.
-                        if (!region.PrivateMemory)
-                            continue;
-
-                        bool found = false;
-
-                        ScanChunks(
-                            memory,
-                            region,
-                            (address, bytes) =>
-                            {
-                                for (int index = 0;
-                                    index + 8 <= bytes.Length;
-                                    index += 8)
-                                {
-                                    ulong value =
-                                        BitConverter.ToUInt64(
-                                            bytes,
-                                            index);
-
-                                    if (!descriptors.Contains(value))
-                                        continue;
-
-                                    descriptorMatches++;
-
-                                    ulong location =
-                                        address + (ulong)index;
-
-                                    if (location < 0x18)
-                                        continue;
-
-                                    ulong instance =
-                                        location - 0x18;
-
-                                    if (!RobloxMemory.ValidPointer(
-                                        instance))
-                                        continue;
-
-                                    checkedInstances++;
-
-                                    if (reader.ClassName(instance) !=
-                                        "DataModel")
-                                        continue;
-
-                                    if (!FindServices(
-                                        memory,
-                                        reader,
-                                        instance,
-                                        out ulong players,
-                                        out ulong workspace,
-                                        out ulong childrenOffset))
-                                        continue;
-
-                                    discoveredModel = instance;
-                                    discoveredPlayers = players;
-                                    discoveredWorkspace = workspace;
-                                    discoveredChildrenOffset =
-                                        childrenOffset;
-
-                                    found = true;
-                                    return false;
-                                }
-
-                                return true;
-                            });
-
-                        if (found)
-                            break;
+                        output.AppendLine(
+                            "Descriptor bytes: " +
+                            BitConverter.ToString(bytes));
                     }
                 }
 
-                output.AppendLine(
-                    "Descriptor references found: " +
-                    descriptorMatches);
+                output.AppendLine();
+
+                var references = new List<ulong>();
+                int referenceLimit = 10000;
+
+                // Second pass: find actual references to that descriptor.
+                // Test every byte offset, not only 8-byte aligned addresses.
+                foreach (Region region in regions)
+                {
+                    ScanRegion(
+                        memory,
+                        region,
+                        (baseAddress, bytes) =>
+                        {
+                            for (int index = 0;
+                                index + 8 <= bytes.Length;
+                                index++)
+                            {
+                                ulong value = ReadUInt64(
+                                    bytes,
+                                    index);
+
+                                if (!descriptors.Contains(value))
+                                    continue;
+
+                                ulong referenceAddress =
+                                    baseAddress + (ulong)index;
+
+                                references.Add(referenceAddress);
+
+                                if (references.Count >= referenceLimit)
+                                    return false;
+                            }
+
+                            return true;
+                        });
+                }
 
                 output.AppendLine(
-                    "Instance candidates checked: " +
-                    checkedInstances);
+                    "Descriptor references: " + references.Count);
+
+                int shown = Math.Min(30, references.Count);
+
+                for (int index = 0; index < shown; index++)
+                {
+                    output.AppendLine(
+                        "Reference[" + index + "]: 0x" +
+                        references[index].ToString("X"));
+
+                    if (memory.ReadBytes(
+                        references[index] - 0x30,
+                        0x70,
+                        out byte[] around))
+                    {
+                        output.AppendLine(
+                            "Nearby bytes: " +
+                            BitConverter.ToString(around));
+                    }
+                }
 
                 output.AppendLine();
 
-                if (discoveredModel != 0)
+                // Try both the old ClassDescriptor offset and nearby
+                // candidates, so one stale offset doesn't stop discovery.
+                var reader = new GameReader(memory);
+
+                ulong model = 0;
+                ulong players = 0;
+                ulong workspace = 0;
+                ulong childrenOffset = 0;
+                ulong selectedDescriptorOffset = 0;
+
+                int validatedClasses = 0;
+
+                foreach (ulong reference in references)
+                {
+                    for (ulong offset = 0x10;
+                        offset <= 0x28;
+                        offset += 8)
+                    {
+                        if (reference < offset)
+                            continue;
+
+                        ulong instance = reference - offset;
+
+                        if (!RobloxMemory.ValidPointer(instance))
+                            continue;
+
+                        string className = ClassNameUsing(
+                            memory,
+                            instance,
+                            offset);
+
+                        if (className != "DataModel")
+                            continue;
+
+                        validatedClasses++;
+
+                        if (!FindServices(
+                            memory,
+                            reader,
+                            instance,
+                            out players,
+                            out workspace,
+                            out childrenOffset))
+                            continue;
+
+                        model = instance;
+                        selectedDescriptorOffset = offset;
+                        break;
+                    }
+
+                    if (model != 0)
+                        break;
+                }
+
+                output.AppendLine(
+                    "Validated DataModel classes: " +
+                    validatedClasses);
+
+                if (model != 0)
                 {
                     output.AppendLine("DISCOVERY: SUCCESS");
-                    output.AppendLine(
-                        "DataModel: 0x" +
-                        discoveredModel.ToString("X"));
-
-                    output.AppendLine(
-                        "Players: 0x" +
-                        discoveredPlayers.ToString("X"));
-
-                    output.AppendLine(
-                        "Workspace: 0x" +
-                        discoveredWorkspace.ToString("X"));
-
-                    output.AppendLine(
-                        "Children offset: 0x" +
-                        discoveredChildrenOffset.ToString("X"));
-
-                    output.AppendLine(
-                        "Players children: " +
-                        CountChildren(
-                            memory,
-                            discoveredPlayers,
-                            discoveredChildrenOffset));
-
-                    output.AppendLine(
-                        "Workspace children: " +
-                        CountChildren(
-                            memory,
-                            discoveredWorkspace,
-                            discoveredChildrenOffset));
+                    output.AppendLine("DataModel: 0x" + model.ToString("X"));
+                    output.AppendLine("Players: 0x" + players.ToString("X"));
+                    output.AppendLine("Workspace: 0x" + workspace.ToString("X"));
+                    output.AppendLine("ClassDescriptor offset: 0x" +
+                        selectedDescriptorOffset.ToString("X"));
+                    output.AppendLine("Children offset: 0x" +
+                        childrenOffset.ToString("X"));
+                    output.AppendLine("Players children: " +
+                        CountChildren(memory, players, childrenOffset));
+                    output.AppendLine("Workspace children: " +
+                        CountChildren(memory, workspace, childrenOffset));
                 }
                 else
                 {
                     output.AppendLine(
-                        "DISCOVERY: no validated DataModel yet");
-
-                    output.AppendLine(
-                        descriptors.Count == 0
-                            ? "No DataModel std::string descriptor matched. " +
-                              "The descriptor/name profile may differ."
-                            : "Descriptors were found, but the Instance or " +
-                              "children layout needs another pass.");
+                        "DISCOVERY: references found, " +
+                        "but no complete object profile yet");
                 }
             }
             catch (Exception error)
@@ -266,63 +293,25 @@ namespace HypershotLite
             }
             finally
             {
-                NativeMethods.CloseHandle(process);
+                NativeMethods.CloseHandle(handle);
             }
 
             return output.ToString();
         }
 
-        private static void FindDescriptorCandidates(
+        private static string ClassNameUsing(
             RobloxMemory memory,
-            ulong baseAddress,
-            byte[] bytes,
-            HashSet<ulong> descriptors)
+            ulong instance,
+            ulong descriptorOffset)
         {
-            byte[] needle = Encoding.ASCII.GetBytes("DataModel");
+            ulong descriptor = memory.Pointer(
+                instance + descriptorOffset);
 
-            for (int index = 0;
-                index + needle.Length <= bytes.Length;
-                index++)
-            {
-                bool match = true;
+            if (!RobloxMemory.ValidPointer(descriptor))
+                return "";
 
-                for (int i = 0; i < needle.Length; i++)
-                {
-                    if (bytes[index + i] != needle[i])
-                    {
-                        match = false;
-                        break;
-                    }
-                }
-
-                if (!match)
-                    continue;
-
-                ulong textAddress =
-                    baseAddress + (ulong)index;
-
-                if (!memory.Read(
-                    textAddress + 0x10,
-                    out ulong length) ||
-                    length != 9)
-                    continue;
-
-                if (!memory.Read(
-                    textAddress + 0x18,
-                    out ulong capacity) ||
-                    capacity != 15)
-                    continue;
-
-                if (textAddress < 0x08)
-                    continue;
-
-                // ClassDescriptorName is assumed at descriptor+0x08,
-                // with the short string buffer beginning there.
-                ulong descriptor = textAddress - 0x08;
-
-                if (RobloxMemory.ValidPointer(descriptor))
-                    descriptors.Add(descriptor);
-            }
+            ulong name = memory.Pointer(descriptor + 0x08);
+            return memory.ReadString(name);
         }
 
         private static bool FindServices(
@@ -331,14 +320,14 @@ namespace HypershotLite
             ulong model,
             out ulong players,
             out ulong workspace,
-            out ulong foundOffset)
+            out ulong childrenOffset)
         {
             players = 0;
             workspace = 0;
-            foundOffset = 0;
+            childrenOffset = 0;
 
             for (ulong offset = 0x40;
-                offset <= 0xC0;
+                offset <= 0xC8;
                 offset += 8)
             {
                 ulong holder = memory.Pointer(model + offset);
@@ -390,7 +379,7 @@ namespace HypershotLite
 
                 players = possiblePlayers;
                 workspace = possibleWorkspace;
-                foundOffset = offset;
+                childrenOffset = offset;
                 return true;
             }
 
@@ -400,14 +389,9 @@ namespace HypershotLite
         private static int CountChildren(
             RobloxMemory memory,
             ulong instance,
-            ulong childrenOffset)
+            ulong offset)
         {
-            ulong holder = memory.Pointer(
-                instance + childrenOffset);
-
-            if (!RobloxMemory.ValidPointer(holder))
-                return 0;
-
+            ulong holder = memory.Pointer(instance + offset);
             ulong begin = memory.Pointer(holder);
             ulong end = memory.Pointer(holder + 8);
 
@@ -416,50 +400,111 @@ namespace HypershotLite
                 return 0;
 
             ulong count = (end - begin) / 0x10;
-
             return count <= 512 ? (int)count : 0;
         }
 
-        private static void ScanChunks(
+        private static void FindDescriptors(
+            RobloxMemory memory,
+            ulong baseAddress,
+            byte[] bytes,
+            HashSet<ulong> descriptors)
+        {
+            byte[] needle = Encoding.ASCII.GetBytes("DataModel");
+
+            for (int index = 0;
+                index + needle.Length <= bytes.Length;
+                index++)
+            {
+                bool match = true;
+
+                for (int i = 0; i < needle.Length; i++)
+                {
+                    if (bytes[index + i] != needle[i])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+
+                if (!match)
+                    continue;
+
+                ulong textAddress =
+                    baseAddress + (ulong)index;
+
+                if (!memory.Read(
+                    textAddress + 0x10,
+                    out ulong length) ||
+                    length != 9 ||
+                    !memory.Read(
+                        textAddress + 0x18,
+                        out ulong capacity) ||
+                    capacity != 15 ||
+                    textAddress < 0x08)
+                    continue;
+
+                ulong descriptor = textAddress - 0x08;
+
+                if (RobloxMemory.ValidPointer(descriptor))
+                    descriptors.Add(descriptor);
+            }
+        }
+
+        private static void ScanRegion(
             RobloxMemory memory,
             Region region,
             Func<ulong, byte[], bool> callback)
         {
-            const ulong chunkSize = 1024 * 1024;
-
             ulong end = region.Base + region.Size;
 
-            for (ulong address = region.Base;
-                address < end;
-                address += chunkSize)
+            ulong address = region.Base;
+
+            // One extra 8-byte window at the end catches values spanning
+            // adjacent chunks.
+            while (address < end)
             {
                 ulong remaining = end - address;
-
                 int length = (int)Math.Min(
-                    chunkSize,
+                    (ulong)ChunkSize,
                     remaining);
 
                 if (!memory.ReadBytes(
                     address,
                     length,
                     out byte[] bytes))
+                {
+                    address += ChunkSize;
                     continue;
+                }
 
                 if (!callback(address, bytes))
                     break;
+
+                address += ChunkSize;
             }
+        }
+
+        private static ulong ReadUInt64(
+            byte[] bytes,
+            int index)
+        {
+            ulong value = 0;
+
+            for (int i = 0; i < 8; i++)
+                value |= (ulong)bytes[index + i] << (i * 8);
+
+            return value;
         }
 
         private static List<Region> ReadRegions(
             IntPtr process)
         {
-            var regions = new List<Region>();
-
+            var result = new List<Region>();
             ulong address = 0;
-            int queries = 0;
+            int count = 0;
 
             while (address < 0x00007FFFFFFFF000 &&
-                   queries < 30000)
+                   count < 40000)
             {
                 UIntPtr returned = VirtualQueryEx(
                     process,
@@ -471,7 +516,7 @@ namespace HypershotLite
                 if (returned == UIntPtr.Zero)
                     break;
 
-                queries++;
+                count++;
 
                 ulong next = info.BaseAddress + info.RegionSize;
 
@@ -491,7 +536,7 @@ namespace HypershotLite
                 bool guarded =
                     (info.Protect & PageGuard) != 0;
 
-                bool usefulType =
+                bool useful =
                     info.Type == MemPrivate ||
                     info.Type == MemMapped ||
                     info.Type == MemImage;
@@ -499,23 +544,21 @@ namespace HypershotLite
                 if (committed &&
                     readable &&
                     !guarded &&
-                    usefulType &&
+                    useful &&
                     info.RegionSize != 0 &&
                     info.RegionSize <= 0x40000000)
                 {
-                    regions.Add(new Region
+                    result.Add(new Region
                     {
                         Base = info.BaseAddress,
-                        Size = info.RegionSize,
-                        PrivateMemory =
-                            info.Type == MemPrivate
+                        Size = info.RegionSize
                     });
                 }
 
                 address = next;
             }
 
-            return regions;
+            return result;
         }
     }
 }
