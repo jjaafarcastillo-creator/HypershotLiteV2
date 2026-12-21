@@ -17,13 +17,17 @@ namespace HypershotLite
         public MainForm()
         {
             Text = "HypershotLite V2 - Game Reader";
+
             Width = 670;
             Height = 460;
+
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
+
             BackColor = Color.FromArgb(18, 20, 27);
             ForeColor = Color.White;
+
             Font = new Font("Segoe UI", 10F);
 
             var title = new Label
@@ -92,7 +96,8 @@ namespace HypershotLite
                 ScrollBars = ScrollBars.Vertical,
                 Text =
                     "Waiting...\r\n" +
-                    "Open normal Roblox Player and enter a Hypershot match first."
+                    "Open normal Roblox Player and enter " +
+                    "a Hypershot match first."
             };
 
             Controls.Add(title);
@@ -102,10 +107,19 @@ namespace HypershotLite
             Controls.Add(loadButton);
             Controls.Add(diagnosticBox);
 
-            FormClosing += (_, _) => Cleanup();
+            FormClosing += MainFormClosing;
         }
 
-        private void LoadButtonClick(object sender, EventArgs e)
+        private void MainFormClosing(
+            object sender,
+            FormClosingEventArgs e)
+        {
+            Cleanup();
+        }
+
+        private void LoadButtonClick(
+            object sender,
+            EventArgs e)
         {
             loadButton.Enabled = false;
 
@@ -117,7 +131,9 @@ namespace HypershotLite
 
                 if (!memory.Open())
                 {
-                    statusLabel.Text = "Could not open Roblox";
+                    statusLabel.Text =
+                        "Could not open Roblox";
+
                     statusLabel.ForeColor =
                         Color.FromArgb(255, 190, 100);
 
@@ -126,35 +142,44 @@ namespace HypershotLite
                 }
 
                 processLabel.Text =
-                    "Roblox process ID: " + memory.Process.Id +
-                    " | Version: " + memory.Version;
+                    "Roblox process ID: " +
+                    memory.Process.Id +
+                    " | Version: " +
+                    memory.Version;
 
                 reader = new GameReader(memory);
 
                 if (!reader.Attach())
                 {
-                    statusLabel.Text = "Game reader needs an offset update";
+                    statusLabel.Text =
+                        "Game reader needs an offset update";
+
                     statusLabel.ForeColor =
                         Color.FromArgb(255, 190, 100);
 
                     diagnosticBox.Text = reader.Error;
                     return;
-                }a
+                }
 
-                statusLabel.Text = "Game reader connected";
+                statusLabel.Text =
+                    "Game reader connected";
+
                 statusLabel.ForeColor =
                     Color.FromArgb(110, 255, 165);
 
-                diagnosticBox.Text = reader.DiagnosticSummary();
+                diagnosticBox.Text =
+                    reader.DiagnosticSummary();
             }
             catch (Exception error)
             {
                 statusLabel.Text = "Reader error";
+
                 statusLabel.ForeColor =
                     Color.FromArgb(255, 130, 130);
 
                 diagnosticBox.Text =
-                    error.GetType().Name + "\r\n" +
+                    error.GetType().Name +
+                    "\r\n" +
                     error.Message;
             }
             finally
@@ -165,7 +190,11 @@ namespace HypershotLite
 
         private void Cleanup()
         {
-            memory?.Close();
+            if (memory != null)
+            {
+                memory.Close();
+            }
+
             memory = null;
             reader = null;
         }
