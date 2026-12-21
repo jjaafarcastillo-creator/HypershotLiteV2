@@ -1,6 +1,6 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -20,7 +20,17 @@ namespace HypershotLite
             Close();
 
             Process = Process.GetProcessesByName("RobloxPlayerBeta")
-                .FirstOrDefaultWithWindow();
+                .FirstOrDefault(candidate =>
+                {
+                    try
+                    {
+                        return candidate.MainWindowHandle != IntPtr.Zero;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                });
 
             if (Process == null)
             {
@@ -35,7 +45,7 @@ namespace HypershotLite
             }
             catch (Exception error)
             {
-                LastError = "Could not read Roblox's main module: " + error.Message;
+                LastError = error.Message;
                 return false;
             }
 
@@ -55,7 +65,10 @@ namespace HypershotLite
             return true;
         }
 
-        public bool ReadBytes(ulong address, int size, out byte[] bytes)
+        public bool ReadBytes(
+            ulong address,
+            int size,
+            out byte[] bytes)
         {
             bytes = null;
 
@@ -84,7 +97,9 @@ namespace HypershotLite
             return bytes.Length == size;
         }
 
-        public bool Read<T>(ulong address, out T value)
+        public bool Read<T>(
+            ulong address,
+            out T value)
             where T : unmanaged
         {
             unsafe
@@ -115,13 +130,21 @@ namespace HypershotLite
             if (!ValidPointer(address))
                 return "";
 
-            if (!Read(address + 0x10, out ulong length) ||
-                length == 0 ||
-                length > 160)
+            /*
+               Roblox/MSVC std::string layout:
+               +0x00 inline buffer or heap pointer
+               +0x10 capacity
+               +0x18 length
+            */
+            if (!Read(address + 0x10,
+                    out ulong capacity) ||
+                capacity > 4096)
                 return "";
 
-            if (!Read(address + 0x18, out ulong capacity) ||
-                capacity > 4096)
+            if (!Read(address + 0x18,
+                    out ulong length) ||
+                length == 0 ||
+                length > 160)
                 return "";
 
             ulong buffer = address;
@@ -134,7 +157,10 @@ namespace HypershotLite
                     return "";
             }
 
-            if (!ReadBytes(buffer, (int)length, out byte[] bytes))
+            if (!ReadBytes(
+                buffer,
+                (int)length,
+                out byte[] bytes))
                 return "";
 
             foreach (byte value in bytes)
@@ -161,27 +187,6 @@ namespace HypershotLite
         public void Dispose()
         {
             Close();
-        }
-    }
-
-    internal static class ProcessExtensions
-    {
-        public static Process FirstOrDefaultWithWindow(
-            this Process[] processes)
-        {
-            foreach (Process process in processes)
-            {
-                try
-                {
-                    if (process.MainWindowHandle != IntPtr.Zero)
-                        return process;
-                }
-                catch
-                {
-                }
-            }
-
-            return null;
         }
     }
 
