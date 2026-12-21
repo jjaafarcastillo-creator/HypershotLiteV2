@@ -19,12 +19,13 @@ namespace HypershotLite
         {
             Close();
 
-            Process = Process.GetProcessesByName("RobloxPlayerBeta")
-                .FirstOrDefault(candidate =>
+            Process = Process.GetProcessesByName(
+                "RobloxPlayerBeta").FirstOrDefault(candidate =>
                 {
                     try
                     {
-                        return candidate.MainWindowHandle != IntPtr.Zero;
+                        return candidate.MainWindowHandle !=
+                            IntPtr.Zero;
                     }
                     catch
                     {
@@ -34,18 +35,27 @@ namespace HypershotLite
 
             if (Process == null)
             {
-                LastError = "Normal Roblox Player is not open.";
+                LastError =
+                    "Normal Roblox Player is not open.";
+
                 return false;
             }
 
             try
             {
-                ImageBase = (ulong)Process.MainModule.BaseAddress;
-                Version = Process.MainModule.FileVersionInfo.FileVersion;
+                ImageBase =
+                    (ulong)Process.MainModule.BaseAddress;
+
+                Version =
+                    Process.MainModule
+                    .FileVersionInfo.FileVersion;
             }
             catch (Exception error)
             {
-                LastError = error.Message;
+                LastError =
+                    "Could not read Roblox's main module: " +
+                    error.Message;
+
                 return false;
             }
 
@@ -57,7 +67,9 @@ namespace HypershotLite
 
             if (handle == IntPtr.Zero)
             {
-                LastError = "OpenProcess failed. Try administrator mode.";
+                LastError =
+                    "OpenProcess failed. Try administrator mode.";
+
                 return false;
             }
 
@@ -106,7 +118,10 @@ namespace HypershotLite
             {
                 value = default;
 
-                if (!ReadBytes(address, sizeof(T), out byte[] bytes))
+                if (!ReadBytes(
+                    address,
+                    sizeof(T),
+                    out byte[] bytes))
                     return false;
 
                 value = MemoryMarshal.Read<T>(bytes);
@@ -116,7 +131,9 @@ namespace HypershotLite
 
         public ulong Pointer(ulong address)
         {
-            return Read(address, out ulong value) ? value : 0;
+            return Read(
+                address,
+                out ulong value) ? value : 0;
         }
 
         public static bool ValidPointer(ulong pointer)
@@ -131,20 +148,26 @@ namespace HypershotLite
                 return "";
 
             /*
-               Roblox/MSVC std::string layout:
+               Roblox/MSVC std::string:
                +0x00 inline buffer or heap pointer
-               +0x10 capacity
-               +0x18 length
-            */
-            if (!Read(address + 0x10,
-                    out ulong capacity) ||
-                capacity > 4096)
-                return "";
+               +0x10 length
+               +0x18 capacity
 
-            if (!Read(address + 0x18,
-                    out ulong length) ||
+               A short string, such as "DataModel", is stored
+               directly inside the object. Long strings use
+               the pointer at +0x00.
+            */
+            if (!Read(
+                address + 0x10,
+                out ulong length) ||
                 length == 0 ||
                 length > 160)
+                return "";
+
+            if (!Read(
+                address + 0x18,
+                out ulong capacity) ||
+                capacity > 4096)
                 return "";
 
             ulong buffer = address;
@@ -195,13 +218,17 @@ namespace HypershotLite
         public const uint ProcessVmRead = 0x0010;
         public const uint ProcessQueryInformation = 0x0400;
 
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport(
+            "kernel32.dll",
+            SetLastError = true)]
         public static extern IntPtr OpenProcess(
             uint access,
             bool inherit,
             int processId);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
+        [DllImport(
+            "kernel32.dll",
+            SetLastError = true)]
         public static extern bool ReadProcessMemory(
             IntPtr process,
             UIntPtr address,
@@ -210,6 +237,7 @@ namespace HypershotLite
             out UIntPtr read);
 
         [DllImport("kernel32.dll")]
-        public static extern bool CloseHandle(IntPtr handle);
+        public static extern bool CloseHandle(
+            IntPtr handle);
     }
 }
