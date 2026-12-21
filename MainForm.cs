@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 
 namespace HypershotLite
@@ -10,16 +11,17 @@ namespace HypershotLite
         private readonly Label processLabel;
         private readonly TextBox diagnosticBox;
         private readonly Button loadButton;
+        private readonly Button scanButton;
 
         private RobloxMemory memory;
         private GameReader reader;
 
         public MainForm()
         {
-            Text = "HypershotLite V2 - Game Reader";
+            Text = "HypershotLite V2 - Client Diagnostics";
 
-            Width = 670;
-            Height = 460;
+            Width = 680;
+            Height = 525;
 
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -37,43 +39,43 @@ namespace HypershotLite
                 ForeColor = Color.FromArgb(110, 255, 165),
                 AutoSize = true,
                 Left = 32,
-                Top = 24
+                Top = 22
             };
 
             var subtitle = new Label
             {
-                Text = "External game reader - profile diagnostic",
+                Text = "External client diagnostics",
                 ForeColor = Color.Silver,
                 AutoSize = true,
                 Left = 36,
-                Top = 78
+                Top = 75
             };
 
             statusLabel = new Label
             {
-                Text = "Join Hypershot, then click LOAD READER.",
+                Text = "Join Hypershot before diagnosing.",
                 Font = new Font("Segoe UI Semibold", 12F),
                 AutoSize = true,
                 Left = 36,
-                Top = 122
+                Top = 116
             };
 
             processLabel = new Label
             {
-                Text = "No memory writes. No DLL injection.",
+                Text = "Read-only. No injection or memory writes.",
                 ForeColor = Color.LightGray,
                 AutoSize = true,
                 Left = 37,
-                Top = 157
+                Top = 150
             };
 
             loadButton = new Button
             {
                 Text = "LOAD READER",
                 Left = 36,
-                Top = 198,
-                Width = 570,
-                Height = 42,
+                Top = 189,
+                Width = 280,
+                Height = 40,
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Color.FromArgb(42, 153, 94),
                 ForeColor = Color.White
@@ -82,12 +84,27 @@ namespace HypershotLite
             loadButton.FlatAppearance.BorderSize = 0;
             loadButton.Click += LoadButtonClick;
 
+            scanButton = new Button
+            {
+                Text = "SCAN CLIENT",
+                Left = 329,
+                Top = 189,
+                Width = 280,
+                Height = 40,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(52, 82, 140),
+                ForeColor = Color.White
+            };
+
+            scanButton.FlatAppearance.BorderSize = 0;
+            scanButton.Click += ScanButtonClick;
+
             diagnosticBox = new TextBox
             {
                 Left = 36,
-                Top = 261,
-                Width = 570,
-                Height = 115,
+                Top = 250,
+                Width = 573,
+                Height = 195,
                 Multiline = true,
                 ReadOnly = true,
                 BackColor = Color.FromArgb(8, 10, 15),
@@ -95,9 +112,9 @@ namespace HypershotLite
                 BorderStyle = BorderStyle.FixedSingle,
                 ScrollBars = ScrollBars.Vertical,
                 Text =
-                    "Waiting...\r\n" +
-                    "Open normal Roblox Player and enter " +
-                    "a Hypershot match first."
+                    "First click LOAD READER.\r\n" +
+                    "If offsets do not match, click SCAN CLIENT.\r\n" +
+                    "The report will be saved beside HypershotLite.exe."
             };
 
             Controls.Add(title);
@@ -105,6 +122,7 @@ namespace HypershotLite
             Controls.Add(statusLabel);
             Controls.Add(processLabel);
             Controls.Add(loadButton);
+            Controls.Add(scanButton);
             Controls.Add(diagnosticBox);
 
             FormClosing += MainFormClosing;
@@ -122,53 +140,58 @@ namespace HypershotLite
             EventArgs e)
         {
             loadButton.Enabled = false;
+            scanButton.Enabled = false;
 
             try
             {
-                Cleanup();
-
-                memory = new RobloxMemory();
-
-                if (!memory.Open())
+                if (memory == null)
                 {
-                    statusLabel.Text =
-                        "Could not open Roblox";
+                    memory = new RobloxMemory();
+                }
 
-                    statusLabel.ForeColor =
-                        Color.FromArgb(255, 190, 100);
+                if (memory.Process == null)
+                {
+                    if (!memory.Open())
+                    {
+                        statusLabel.Text = "Could not open Roblox";
+                        statusLabel.ForeColor =
+                            Color.FromArgb(255, 190, 100);
 
-                    diagnosticBox.Text = memory.LastError;
-                    return;
+                        diagnosticBox.Text = memory.LastError;
+                        return;
+                    }
                 }
 
                 processLabel.Text =
-                    "Roblox process ID: " +
-                    memory.Process.Id +
-                    " | Version: " +
-                    memory.Version;
+                    "Roblox process ID: " + memory.Process.Id +
+                    " | Version: " + memory.Version;
 
                 reader = new GameReader(memory);
 
                 if (!reader.Attach())
                 {
                     statusLabel.Text =
-                        "Game reader needs an offset update";
+                        "Reader attached, but offsets need updating";
 
                     statusLabel.ForeColor =
                         Color.FromArgb(255, 190, 100);
 
-                    diagnosticBox.Text = reader.Error;
+                    diagnosticBox.Text =
+                        reader.Error +
+                        "\r\n\r\n" +
+                        "Now click SCAN CLIENT.\r\n" +
+                        "It can take several seconds. " +
+                        "Do not close Roblox during the scan.";
+
                     return;
                 }
 
-                statusLabel.Text =
-                    "Game reader connected";
+                statusLabel.Text = "Game reader connected";
 
                 statusLabel.ForeColor =
                     Color.FromArgb(110, 255, 165);
 
-                diagnosticBox.Text =
-                    reader.DiagnosticSummary();
+                diagnosticBox.Text = reader.DiagnosticSummary();
             }
             catch (Exception error)
             {
@@ -185,6 +208,81 @@ namespace HypershotLite
             finally
             {
                 loadButton.Enabled = true;
+                scanButton.Enabled = true;
+            }
+        }
+
+        private void ScanButtonClick(
+            object sender,
+            EventArgs e)
+        {
+            loadButton.Enabled = false;
+            scanButton.Enabled = false;
+
+            try
+            {
+                statusLabel.Text = "Scanning... please wait";
+
+                statusLabel.ForeColor =
+                    Color.FromArgb(110, 220, 255);
+
+                diagnosticBox.Text =
+                    "Scanning readable client memory for diagnostics.\r\n" +
+                    "This window may pause for several seconds.";
+
+                diagnosticBox.Refresh();
+                statusLabel.Refresh();
+                Application.DoEvents();
+
+                if (memory == null || memory.Process == null)
+                {
+                    memory?.Close();
+                    memory = new RobloxMemory();
+
+                    if (!memory.Open())
+                    {
+                        diagnosticBox.Text = memory.LastError;
+                        return;
+                    }
+                }
+
+                string report = ClientScanner.ScanForDiagnostics(memory);
+
+                string reportPath = Path.Combine(
+                    Application.StartupPath,
+                    "HypershotLite-diagnostic.txt");
+
+                File.WriteAllText(reportPath, report);
+
+                statusLabel.Text = "Scan complete";
+
+                statusLabel.ForeColor =
+                    Color.FromArgb(110, 255, 165);
+
+                diagnosticBox.Text =
+                    "Report saved:\r\n" +
+                    reportPath +
+                    "\r\n\r\n" +
+                    "Open that text file, select all, copy, " +
+                    "and paste it here.\r\n\r\n" +
+                    report;
+            }
+            catch (Exception error)
+            {
+                statusLabel.Text = "Scanner error";
+
+                statusLabel.ForeColor =
+                    Color.FromArgb(255, 130, 130);
+
+                diagnosticBox.Text =
+                    error.GetType().Name +
+                    "\r\n" +
+                    error.Message;
+            }
+            finally
+            {
+                loadButton.Enabled = true;
+                scanButton.Enabled = true;
             }
         }
 
