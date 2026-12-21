@@ -34,11 +34,14 @@ namespace HypershotLite
             public ulong Size;
         }
 
-        private sealed class PointerMatches
+        private struct ServiceMatch
         {
-            public int Descriptor;
-            public int InlineName;
-            public int Vtable;
+            public ulong Instance;
+            public ulong DescriptorOffset;
+            public ulong ChildrenOffset;
+            public ulong Players;
+            public ulong Workspace;
+            public ulong NameOffset;
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -59,7 +62,7 @@ namespace HypershotLite
             var output = new StringBuilder();
 
             output.AppendLine(
-                "HypershotLite V2 client discovery v8.1");
+                "HypershotLite V2 client discovery v9");
 
             output.AppendLine(
                 "Roblox version: " + memory.Version);
@@ -78,11 +81,7 @@ namespace HypershotLite
                 List<Region> regions = ReadRegions(process);
                 var descriptors = new HashSet<ulong>();
 
-                output.AppendLine(
-                    "Readable committed regions: " + regions.Count);
-
-                // A single region list is used for every pass. This avoids
-                // heap-address changes making different passes inconsistent.
+                // Find exactly the DataModel short string record.
                 foreach (Region region in regions)
                 {
                     ScanRegion(
@@ -90,79 +89,80 @@ namespace HypershotLite
                         region,
                         (address, bytes) =>
                         {
-                            FindDescriptors(
+                            FindDataModelMetadata(
                                 memory,
                                 address,
                                 bytes,
                                 descriptors);
 
-                            return descriptors.Count < 16;
+                            return descriptors.Count < 8;
                         });
 
-                    if (descriptors.Count >= 16)
+                    if (descriptors.Count >= 8)
                         break;
                 }
 
-                output.AppendLine(
-                    "Descriptor candidates: " + descriptors.Count);
+                ulong dataModelDescriptor = 0;
 
-                if (descriptors.Count == 0)
-                {
-                    output.AppendLine(
-                        "No exact short-string DataModel descriptor found.");
-                    return output.ToString();
-                }
-
-                ulong descriptor = 0;
-
-                foreach (ulong candidate in descriptors)
+                foreach (ulong descriptor in descriptors)
                 {
                     string text = memory.ReadString(
-                        candidate + 0x08);
+                        descriptor + 0x08);
 
                     output.AppendLine(
                         "Candidate 0x" +
-                        candidate.ToString("X") +
-                        " gives class text: '" +
-                        text + "'");
+                        descriptor.ToString("X") +
+                        " class text: '" + text + "'");
 
                     if (text == "DataModel")
                     {
-                        descriptor = candidate;
+                        dataModelDescriptor = descriptor;
                         break;
                     }
                 }
 
-                if (descriptor == 0)
+                if (dataModelDescriptor == 0)
                 {
                     output.AppendLine(
-                        "Candidate validation failed using ReadString(+0x08).");
+                        "No validated DataModel metadata record.");
+
                     return output.ToString();
                 }
 
-                ulong vtable = memory.Pointer(descriptor);
-                ulong inlineNameAddress = descriptor + 0x08;
+                ulong inlineStringAddress =
+                    dataModelDescriptor + 0x08;
 
                 output.AppendLine(
-                    "Verified DataModel descriptor: 0x" +
-                    descriptor.ToString("X"));
-
-                output.AppendLine(
-                    "Descriptor vtable: 0x" +
-                    vtable.ToString("X"));
+                    "Verified DataModel metadata: 0x" +
+                    dataModelDescriptor.ToString("X"));
 
                 output.AppendLine(
                     "Inline name address: 0x" +
-                    inlineNameAddress.ToString("X"));
+                    inlineStringAddress.ToString("X"));
 
-                var counts = new PointerMatches();
+                ulong descriptorVtable =
+                    memory.Pointer(dataModelDescriptor);
 
-                var descriptorReferences = new List<ulong>();
-                var inlineNameReferences = new List<ulong>();
+                output.AppendLine(
+                    "Descriptor vtable: 0x" +
+                    descriptorVtable.ToString("X"));
 
-                const int storedReferenceLimit = 40;
+                /*
+                   IMPORTANT:
+                   Reflection descriptors can have an intermediate abstract
+                   type descriptor before the concrete DataModel descriptor.
+                   A live instance does not necessarily store the descriptor
+                   we initially found. Track BOTH class descriptor pointers
+                   and inline string metadata references.
 
-                // Search all readable committed memory for references.
+                   For every pointer to descriptor+8, collected from all
+                   committed memory, test descriptor base candidates in a
+                   nearby metadata window rather than assuming that the
+                   caller's location itself is the instance descriptor.
+                */
+                var graphAnchors = new HashSet<ulong>();
+                var anchorLocations = new List<ulong>();
+
                 foreach (Region region in regions)
                 {
                     ScanRegion(
@@ -172,121 +172,143 @@ namespace HypershotLite
                         {
                             for (int index = 0;
                                 index + 8 <= bytes.Length;
-                                index++)
+                                index += 8)
                             {
                                 ulong value = ReadUInt64(
                                     bytes,
                                     index);
 
+                                bool pointsAtName =
+                                    value == inlineStringAddress;
+
+                                bool pointsAtRecord =
+                                    value == dataModelDescriptor;
+
+                                if (!pointsAtName && !pointsAtRecord)
+                                    continue;
+
                                 ulong location =
                                     address + (ulong)index;
 
-                                if (value == descriptor)
+                                anchorLocations.Add(location);
+
+                                // Include the descriptor itself. The code
+                                // that consumed this pointer may refer to an
+                                // adjacent structure too.
+                                Add16ByteNeighborhood(
+                                    graphAnchors,
+                                    dataModelDescriptor);
+
+                                if (pointsAtName)
                                 {
-                                    counts.Descriptor++;
+                                    // A common string-ref metadata layout is
+                                    // metadata+8 == inline string address.
+                                    ulong candidate =
+                                        location - 0x08;
 
-                                    if (descriptorReferences.Count <
-                                        storedReferenceLimit)
-                                    {
-                                        descriptorReferences.Add(location);
-                                    }
+                                    Add16ByteNeighborhood(
+                                        graphAnchors,
+                                        candidate);
                                 }
-
-                                if (value == inlineNameAddress)
-                                {
-                                    counts.InlineName++;
-
-                                    if (inlineNameReferences.Count <
-                                        storedReferenceLimit)
-                                    {
-                                        inlineNameReferences.Add(location);
-                                    }
-                                }
-
-                                if (value == vtable)
-                                    counts.Vtable++;
                             }
 
                             return true;
                         });
                 }
 
-                output.AppendLine();
                 output.AppendLine(
-                    "Descriptor references: " + counts.Descriptor);
-
-                output.AppendLine(
-                    "Inline-name references: " + counts.InlineName);
+                    "Metadata anchor pointer locations: " +
+                    anchorLocations.Count);
 
                 output.AppendLine(
-                    "Descriptor-vtable references: " + counts.Vtable);
+                    "Potential descriptor anchors: " +
+                    graphAnchors.Count);
 
-                output.AppendLine();
-                output.AppendLine(
-                    "=== Inline-name pointer table samples ===");
+                int graphHits = 0;
+                var possibleInstances = new HashSet<ulong>();
 
-                ShowReferences(
-                    memory,
-                    inlineNameReferences,
-                    output);
-
-                output.AppendLine();
-                output.AppendLine(
-                    "=== Descriptor pointer samples ===");
-
-                ShowReferences(
-                    memory,
-                    descriptorReferences,
-                    output);
-
-                output.AppendLine();
-                output.AppendLine(
-                    "=== Object validation ===");
-
-                var possibleModels = new HashSet<ulong>();
-
-                foreach (ulong reference in descriptorReferences)
+                // Find live object references to any candidate anchor.
+                foreach (Region region in regions)
                 {
-                    for (int distance = 0x08;
-                        distance <= 0x80;
-                        distance += 8)
-                    {
-                        if (reference >= (ulong)distance)
+                    ScanRegion(
+                        memory,
+                        region,
+                        (address, bytes) =>
                         {
-                            possibleModels.Add(
-                                reference - (ulong)distance);
-                        }
-                    }
+                            for (int index = 0;
+                                index + 8 <= bytes.Length;
+                                index += 8)
+                            {
+                                ulong value = ReadUInt64(
+                                    bytes,
+                                    index);
+
+                                if (!graphAnchors.Contains(value))
+                                    continue;
+
+                                graphHits++;
+
+                                ulong location =
+                                    address + (ulong)index;
+
+                                // Try object-start relationships using the
+                                // reference as a presumed class-descriptor
+                                // field. Save object+offset as validation
+                                // context later.
+                                for (ulong offset = 0x08;
+                                    offset <= 0x40;
+                                    offset += 8)
+                                {
+                                    if (location >= offset)
+                                    {
+                                        possibleInstances.Add(
+                                            location - offset);
+                                    }
+                                }
+                            }
+
+                            return true;
+                        });
                 }
 
-                ulong foundModel = 0;
-                ulong foundDescriptorOffset = 0;
-                ulong foundChildrenOffset = 0;
-                ulong foundPlayers = 0;
-                ulong foundWorkspace = 0;
+                output.AppendLine(
+                    "Potential object-reference hits: " + graphHits);
 
-                foreach (ulong instance in possibleModels)
+                output.AppendLine(
+                    "Potential object instances: " +
+                    possibleInstances.Count);
+
+                /*
+                   The main mistake of V8 was treating service descriptors
+                   as if they equal DataModel's metadata. Here each child
+                   descriptor is recognized only by reading its inline name,
+                   not comparing it to the DataModel descriptor itself.
+                */
+                var matches = new List<ServiceMatch>();
+                int inspected = 0;
+
+                foreach (ulong instance in possibleInstances)
                 {
-                    if (foundModel != 0)
+                    if (matches.Count >= 10)
                         break;
 
                     for (ulong descriptorOffset = 0x08;
-                        descriptorOffset <= 0x80;
+                        descriptorOffset <= 0x40;
                         descriptorOffset += 8)
                     {
-                        if (memory.Pointer(
-                            instance + descriptorOffset) !=
-                            descriptor)
-                            continue;
+                        inspected++;
 
-                        // Inline short strings are stored at descriptor+0x08.
-                        if (ClassNameAt(
+                        if (!HasDataModelDescriptor(
                             memory,
                             instance,
-                            descriptorOffset) != "DataModel")
+                            descriptorOffset,
+                            dataModelDescriptor,
+                            inlineStringAddress,
+                            graphAnchors))
                             continue;
 
-                        if (!FindServices(
+                        // Validate DataModel service children as a profile.
+                        if (!TryServiceGraph(
                             memory,
                             instance,
                             descriptorOffset,
@@ -295,52 +317,180 @@ namespace HypershotLite
                             out ulong childrenOffset))
                             continue;
 
-                        foundModel = instance;
-                        foundDescriptorOffset = descriptorOffset;
-                        foundPlayers = players;
-                        foundWorkspace = workspace;
-                        foundChildrenOffset = childrenOffset;
+                        matches.Add(new ServiceMatch
+                        {
+                            Instance = instance,
+                            DescriptorOffset = descriptorOffset,
+                            ChildrenOffset = childrenOffset,
+                            Players = players,
+                            Workspace = workspace,
+                            NameOffset = DiscoverNameOffset(
+                                memory,
+                                instance)
+                        });
+
                         break;
                     }
                 }
 
                 output.AppendLine(
-                    "Object candidates checked: " +
-                    possibleModels.Count);
+                    "Profile validation attempts: " + inspected);
 
-                if (foundModel != 0)
+                output.AppendLine();
+
+                if (matches.Count != 0)
                 {
+                    ServiceMatch result = matches[0];
+
                     output.AppendLine("DISCOVERY: SUCCESS");
 
-                    output.AppendLine(
-                        "DataModel: 0x" +
-                        foundModel.ToString("X"));
-
-                    output.AppendLine(
-                        "Players: 0x" +
-                        foundPlayers.ToString("X"));
-
-                    output.AppendLine(
-                        "Workspace: 0x" +
-                        foundWorkspace.ToString("X"));
-
-                    output.AppendLine(
-                        "ClassDescriptor offset: 0x" +
-                        foundDescriptorOffset.ToString("X"));
-
-                    output.AppendLine(
-                        "Children offset: 0x" +
-                        foundChildrenOffset.ToString("X"));
+                    PrintMatch(
+                        result,
+                        output);
                 }
                 else
                 {
                     output.AppendLine(
-                        "Descriptor confirmed, but DataModel's live " +
-                        "pointer-metadata graph is still unresolved.");
+                        "Direct pointer graph not complete.");
+                    output.AppendLine(
+                        "Starting generic DataModel heap heuristic...");
+
+                    /*
+                       Generic heap-instance heuristic:
+                       search private committed regions for a candidate's
+                       children-holder + begin/end vector values directly.
+                       For each plausible holder+pair list, find the
+                       Players/Workspace pair through live inline names.
+                    */
+                    ulong foundModel = 0;
+                    ulong foundDescriptorOffset = 0;
+                    ulong foundChildrenOffset = 0;
+                    ulong foundPlayers = 0;
+                    ulong foundWorkspace = 0;
+
+                    int fallbackChecks = 0;
+
+                    foreach (Region region in regions)
+                    {
+                        // Focus on private heap for live instances.
+                        ScanRegion(
+                            memory,
+                            region,
+                            (address, bytes) =>
+                            {
+                                for (int index = 0x08;
+                                    index <= 0x40;
+                                    index += 8)
+                                {
+                                    if (index + 0xD0 >= bytes.Length)
+                                        break;
+
+                                    ulong possibleInstance =
+                                        address + (ulong)index;
+
+                                    ulong descriptor =
+                                        memory.Pointer(
+                                            possibleInstance);
+
+                                    if (!RobloxMemory.ValidPointer(
+                                        descriptor))
+                                        continue;
+
+                                    string name =
+                                        memory.ReadString(
+                                            descriptor + 0x08);
+
+                                    if (name != "DataModel")
+                                        continue;
+
+                                    fallbackChecks++;
+
+                                    if (TryServiceGraph(
+                                        memory,
+                                        possibleInstance,
+                                        0,
+                                        out ulong players,
+                                        out ulong workspace,
+                                        out ulong childrenOffset))
+                                    {
+                                        foundModel = possibleInstance;
+                                        foundDescriptorOffset = 0;
+                                        foundPlayers = players;
+                                        foundWorkspace = workspace;
+                                        foundChildrenOffset =
+                                            childrenOffset;
+                                        return false;
+                                    }
+                                }
+
+                                return true;
+                            });
+
+                        if (foundModel != 0)
+                            break;
+                    }
 
                     output.AppendLine(
-                        "Next: follow inline-name records and inspect their " +
-                        "parent metadata. No project restart is needed.");
+                        "Fallback object attempts: " +
+                        fallbackChecks);
+
+                    if (foundModel != 0)
+                    {
+                        output.AppendLine("DISCOVERY: SUCCESS");
+                        output.AppendLine(
+                            "DataModel: 0x" +
+                            foundModel.ToString("X"));
+                        output.AppendLine(
+                            "Players: 0x" +
+                            foundPlayers.ToString("X"));
+                        output.AppendLine(
+                            "Workspace: 0x" +
+                            foundWorkspace.ToString("X"));
+                        output.AppendLine(
+                            "ClassDescriptor offset: 0x" +
+                            foundDescriptorOffset.ToString("X"));
+                        output.AppendLine(
+                            "Children offset: 0x" +
+                            foundChildrenOffset.ToString("X"));
+                    }
+                }
+
+                // Print limited metadata evidence if discovery needs
+                // a code-level profile/signature update next.
+                if (output.ToString().IndexOf(
+                    "DISCOVERY: SUCCESS") < 0)
+                {
+                    output.AppendLine();
+                    output.AppendLine(
+                        "No validated DataModel yet. Send these last lines.");
+                    output.AppendLine(
+                        "Static DataModel descriptor RVA is not the model.");
+
+                    for (int index = 0;
+                        index < Math.Min(
+                            8,
+                            anchorLocations.Count);
+                        index++)
+                    {
+                        ulong location = anchorLocations[index];
+                        output.AppendLine(
+                            "Metadata location[" + index + "]: 0x" +
+                            location.ToString("X"));
+
+                        if (location >= 0x20 &&
+                            memory.ReadBytes(
+                                location - 0x18,
+                                0x60,
+                                out byte[] nearby))
+                        {
+                            output.AppendLine(
+                                BitConverter.ToString(nearby));
+                        }
+                    }
+
+                    output.AppendLine(
+                        "RESULT: Need direct instance/profile pointer probe, " +
+                        "not another string-layout change.");
                 }
             }
             catch (Exception error)
@@ -356,58 +506,63 @@ namespace HypershotLite
             return output.ToString();
         }
 
-        private static void ShowReferences(
-            RobloxMemory memory,
-            List<ulong> references,
+        private static void PrintMatch(
+            ServiceMatch result,
             StringBuilder output)
         {
-            if (references.Count == 0)
-            {
-                output.AppendLine("(none)");
-                return;
-            }
+            output.AppendLine(
+                "DataModel: 0x" +
+                result.Instance.ToString("X"));
 
-            for (int index = 0;
-                index < references.Count;
-                index++)
-            {
-                ulong location = references[index];
+            output.AppendLine(
+                "ClassDescriptor offset: 0x" +
+                result.DescriptorOffset.ToString("X"));
 
-                output.AppendLine(
-                    "[" + index + "] at 0x" +
-                    location.ToString("X"));
+            output.AppendLine(
+                "Children offset: 0x" +
+                result.ChildrenOffset.ToString("X"));
 
-                if (location < 0x20)
-                    continue;
+            output.AppendLine(
+                "Name offset: 0x" +
+                result.NameOffset.ToString("X"));
 
-                if (memory.ReadBytes(
-                    location - 0x20,
-                    0x50,
-                    out byte[] bytes))
-                {
-                    output.AppendLine(
-                        "Nearby bytes: " +
-                        BitConverter.ToString(bytes));
-                }
-            }
+            output.AppendLine(
+                "Players: 0x" +
+                result.Players.ToString("X"));
+
+            output.AppendLine(
+                "Workspace: 0x" +
+                result.Workspace.ToString("X"));
         }
 
-        private static string ClassNameAt(
+        private static bool HasDataModelDescriptor(
             RobloxMemory memory,
             ulong instance,
-            ulong descriptorOffset)
+            ulong descriptorOffset,
+            ulong descriptor,
+            ulong inlineNameAddress,
+            HashSet<ulong> anchors)
         {
-            ulong descriptor = memory.Pointer(
+            ulong value = memory.Pointer(
                 instance + descriptorOffset);
 
-            if (!RobloxMemory.ValidPointer(descriptor))
-                return "";
+            if (value == descriptor ||
+                value == inlineNameAddress ||
+                anchors.Contains(value))
+            {
+                string text = ClassNameAt(
+                    memory,
+                    instance,
+                    descriptorOffset);
 
-            // V6 descriptor bytes prove short names are inline here.
-            return memory.ReadString(descriptor + 0x08);
+                if (text == "DataModel")
+                    return true;
+            }
+
+            return false;
         }
 
-        private static bool FindServices(
+        private static bool TryServiceGraph(
             RobloxMemory memory,
             ulong model,
             ulong descriptorOffset,
@@ -420,7 +575,7 @@ namespace HypershotLite
             childrenOffset = 0;
 
             for (ulong offset = 0x30;
-                offset <= 0xD0;
+                offset <= 0xD8;
                 offset += 8)
             {
                 ulong holder = memory.Pointer(
@@ -433,11 +588,15 @@ namespace HypershotLite
                 ulong end = memory.Pointer(holder + 8);
 
                 if (!RobloxMemory.ValidPointer(begin) ||
-                    end <= begin ||
-                    (end - begin) % 0x10 != 0)
+                    end <= begin)
                     continue;
 
-                ulong count = (end - begin) / 0x10;
+                ulong span = end - begin;
+
+                if (span % 0x10 != 0)
+                    continue;
+
+                ulong count = span / 0x10;
 
                 if (count < 3 || count > 128)
                     continue;
@@ -479,24 +638,93 @@ namespace HypershotLite
             return false;
         }
 
-        private static void FindDescriptors(
+        private static string ClassNameAt(
+            RobloxMemory memory,
+            ulong instance,
+            ulong descriptorOffset)
+        {
+            ulong descriptor = memory.Pointer(
+                instance + descriptorOffset);
+
+            if (!RobloxMemory.ValidPointer(descriptor))
+                return "";
+
+            string inline = memory.ReadString(
+                descriptor + 0x08);
+
+            if (inline.Length != 0)
+                return inline;
+
+            // Optional support for a pointer-to-string layout.
+            ulong namePointer = memory.Pointer(
+                descriptor + 0x08);
+
+            return memory.ReadString(namePointer);
+        }
+
+        private static ulong DiscoverNameOffset(
+            RobloxMemory memory,
+            ulong instance)
+        {
+            for (ulong offset = 0x50;
+                offset <= 0x120;
+                offset += 8)
+            {
+                ulong location = memory.Pointer(
+                    instance + offset);
+
+                string text = memory.ReadString(location);
+
+                if (text == "Game" ||
+                    text == "DataModel" ||
+                    text == "Players" ||
+                    text == "Workspace" ||
+                    text.StartsWith("game."))
+                    return offset;
+            }
+
+            return 0;
+        }
+
+        private static void Add16ByteNeighborhood(
+            HashSet<ulong> values,
+            ulong address)
+        {
+            if (address >= 0x10)
+            {
+                for (int offset = -0x10;
+                    offset <= 0x10;
+                    offset += 8)
+                {
+                    ulong possible =
+                        (ulong)((long)address + offset);
+
+                    if (RobloxMemory.ValidPointer(possible))
+                        values.Add(possible);
+                }
+            }
+        }
+
+        private static void FindDataModelMetadata(
             RobloxMemory memory,
             ulong baseAddress,
             byte[] bytes,
             HashSet<ulong> descriptors)
         {
-            byte[] needle =
-                Encoding.ASCII.GetBytes("DataModel");
+            byte[] name = Encoding.ASCII.GetBytes(
+                "DataModel");
 
             for (int start = 0;
-                start + needle.Length <= bytes.Length;
+                start + name.Length <= bytes.Length;
                 start++)
             {
                 bool match = true;
 
-                for (int i = 0; i < needle.Length; i++)
+                for (int index = 0;
+                    index < name.Length;
+                    index++)
                 {
-                    if (bytes[start + i] != needle[i])
+                    if (bytes[start + index] != name[index])
                     {
                         match = false;
                         break;
@@ -512,9 +740,6 @@ namespace HypershotLite
                 if (textAddress < 0x08)
                     continue;
 
-                // Based on your V6 raw descriptor bytes:
-                // text+0x10 = length 9
-                // text+0x18 = capacity 15
                 if (!memory.Read(
                     textAddress + 0x10,
                     out ulong length) ||
@@ -539,7 +764,6 @@ namespace HypershotLite
 
         private static bool IsReadable(uint protection)
         {
-            // Preserve modifier bits; compare only the low protection byte.
             uint basic = protection & 0xFF;
 
             return basic == 0x02 ||
@@ -555,7 +779,6 @@ namespace HypershotLite
             IntPtr process)
         {
             var result = new List<Region>();
-
             ulong address = 0;
             int count = 0;
 
@@ -635,14 +858,8 @@ namespace HypershotLite
         {
             ulong value = 0;
 
-            for (int indexByte = 0;
-                indexByte < 8;
-                indexByte++)
-            {
-                value |=
-                    (ulong)bytes[index + indexByte] <<
-                    (indexByte * 8);
-            }
+            for (int i = 0; i < 8; i++)
+                value |= (ulong)bytes[index + i] << (i * 8);
 
             return value;
         }
